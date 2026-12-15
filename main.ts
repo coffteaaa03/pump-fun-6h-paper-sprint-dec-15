@@ -1,25 +1,37 @@
-// Entry point for the pump.fun 6h paper sprint (agent-fun/replay/v2).
+// Wire shim for agent-fun/replay/v2 (pump.fun 6h paper sprint, Dec 15).
 //
-// Self-contained wire shim: reads hello/batch/done JSON lines on stdin,
-// keeps account, positions, curve reserves and pending orders current,
-// asks strategy.ts for orders on every batch, and writes exactly one
-// reply line per batch echoing its seq. No network, no clock, no
-// randomness: the two graded executions produce identical action logs.
+// Reads hello / batch / done JSON lines from stdin, keeps the account,
+// positions, curve reserves and in-flight orders up to date, asks the
+// strategy for orders on each batch, and answers with exactly one reply
+// line per batch echoing its seq. Nothing here reads the clock, the
+// network or a random source, so two graded runs emit identical logs.
 
 import { createBot, DEFAULT_PARAMS } from './strategy.ts';
 
-const bot = createBot(DEFAULT_PARAMS);
+const strategy = createBot(DEFAULT_PARAMS);
 
-class State {
+type Reserves = {
+  mint: string;
+  created_slot: number | null;
+  virtual_token_reserves: bigint;
+  virtual_quote_reserves: bigint;
+  real_token_reserves: bigint;
+  real_quote_reserves: bigint;
+  reserves_slot: number;
+  trades: number;
+  complete: boolean;
+};
+
+class Book {
   hello: any;
   seq = -1;
   slot = -1;
   cash: bigint;
   positions = new Map<string, { token_amount: bigint; cost_lamports: bigint }>();
-  curves = new Map<string, any>();
+  curves = new Map<string, Reserves>();
   pending = new Map<string, { order: any; seq: number; decided_slot: number }>();
-  usedIds = new Set<string>();
-  nextId = 1;
+  private seenIds = new Set<string>();
+  private counter = 1;
 
   constructor(hello: any) {
     this.hello = hello;
@@ -31,10 +43,11 @@ class State {
       BigInt(this.hello.fees.priority_fee_lamports);
   }
 
+  // The harness caps one batch's buys on a coin at 1% of its real reserve.
   maxBuyLamports(mint: string): bigint {
-    const curve = this.curves.get(mint);
-    if (!curve || curve.complete) return 0n;
-    return curve.real_quote_reserves *
+    const c = this.curves.get(mint);
+    if (!c || c.complete) return 0n;
+    return c.real_quote_reserves *
       BigInt(this.hello.caps.max_order_bps_of_real_reserve) / 10000n;
   }
 
@@ -48,19 +61,19 @@ class State {
 
   freeCashLamports(): bigint {
     let free = this.cash;
-    const tx = this.txFeeLamports();
+    const fee = this.txFeeLamports();
     for (const p of this.pending.values()) {
-      free -= tx;
+      free -= fee;
       if (p.order.side === 'buy') free -= BigInt(p.order.quote_lamports);
     }
     return free;
   }
 
-  curve(mint: string, createdSlot: number | null, slot: number): any {
+  private curveFor(mint: string, created: number | null, slot: number): Reserves {
     let c = this.curves.get(mint);
     if (!c) {
       c = {
-        mint, created_slot: createdSlot,
+        mint, created_slot: created,
         virtual_token_reserves: 0n, virtual_quote_reserves: 0n,
         real_token_reserves: 0n, real_quote_reserves: 0n,
         reserves_slot: slot, trades: 0, complete: false,
@@ -70,11 +83,11 @@ class State {
     return c;
   }
 
-  setReserves(c: any, e: any, slot: number) {
-    c.virtual_token_reserves = BigInt(e.virtual_token_reserves);
-    c.virtual_quote_reserves = BigInt(e.virtual_quote_reserves);
-    c.real_token_reserves = BigInt(e.real_token_reserves);
-    c.real_quote_reserves = BigInt(e.real_quote_reserves ?? '0');
+  private storeReserves(c: Reserves, src: any, slot: number) {
+    c.virtual_token_reserves = BigInt(src.virtual_token_reserves);
+    c.virtual_quote_reserves = BigInt(src.virtual_quote_reserves);
+    c.real_token_reserves = BigInt(src.real_token_reserves);
+    c.real_quote_reserves = BigInt(src.real_quote_reserves ?? '0');
     c.reserves_slot = slot;
   }
 
@@ -94,54 +107,57 @@ class State {
       }
     }
     for (const m of batch.marks) {
-      const existing = this.curves.get(m.mint);
-      if (existing && m.slot < existing.reserves_slot) continue;
-      this.setReserves(this.curve(m.mint, null, m.slot), m, m.slot);
+      const known = this.curves.get(m.mint);
+      if (known && m.slot < known.reserves_slot) continue;
+      this.storeReserves(this.curveFor(m.mint, null, m.slot), m, m.slot);
     }
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        const c = this.curve(e.mint, e.slot, e.slot);
+        const c = this.curveFor(e.mint, e.slot, e.slot);
         c.created_slot = e.slot;
-        this.setReserves(c, e, e.slot);
+        this.storeReserves(c, e, e.slot);
         c.real_quote_reserves = 0n;
       } else if (e.event === 'TradeEvent') {
-        const c = this.curve(e.mint, null, e.slot);
-        this.setReserves(c, e, e.slot);
+        const c = this.curveFor(e.mint, null, e.slot);
+        this.storeReserves(c, e, e.slot);
         c.trades += 1;
       } else {
-        this.curve(e.mint, null, e.slot).complete = true;
+        this.curveFor(e.mint, null, e.slot).complete = true;
       }
     }
   }
 
-  toWireOrders(result: any): any[] {
-    if (!result) return [];
+  private freshId(): string {
+    let id = `o${this.counter++}`;
+    while (this.seenIds.has(id)) id = `o${this.counter++}`;
+    return id;
+  }
+
+  encodeOrders(wanted: any): any[] {
+    if (!wanted) return [];
     const cap = this.hello.caps.max_orders_per_batch;
-    const orders: any[] = [];
-    for (const o of result.slice(0, cap)) {
-      let id = o.client_id;
-      if (!id) {
-        do { id = `o${this.nextId++}`; } while (this.usedIds.has(id));
-      }
-      this.usedIds.add(id);
+    const wire: any[] = [];
+    for (const o of wanted.slice(0, cap)) {
+      const id = o.client_id ?? this.freshId();
+      this.seenIds.add(id);
       if (o.side === 'buy') {
-        orders.push({
+        wire.push({
           side: 'buy', client_id: id, mint: o.mint,
           quote_lamports: BigInt(o.quote_lamports).toString(),
           max_slippage_bps: o.max_slippage_bps,
         });
       } else {
-        orders.push({
+        wire.push({
           side: 'sell', client_id: id, mint: o.mint,
           token_amount: BigInt(o.token_amount).toString(),
           max_slippage_bps: o.max_slippage_bps,
         });
       }
     }
-    return orders;
+    return wire;
   }
 
-  record(orders: any[]) {
+  remember(orders: any[]) {
     for (const order of orders) {
       this.pending.set(order.client_id, {
         order, seq: this.seq, decided_slot: this.slot,
@@ -150,24 +166,24 @@ class State {
   }
 }
 
-let state: State | null = null;
-let buffer = '';
+let book: Book | null = null;
+let leftover = '';
 process.stdin.setEncoding('utf8');
 for await (const chunk of process.stdin) {
-  buffer += chunk;
-  let cut = buffer.indexOf('\n');
+  leftover += chunk;
+  let cut = leftover.indexOf('\n');
   while (cut >= 0) {
-    const line = buffer.slice(0, cut).trim();
-    buffer = buffer.slice(cut + 1);
-    cut = buffer.indexOf('\n');
+    const line = leftover.slice(0, cut).trim();
+    leftover = leftover.slice(cut + 1);
+    cut = leftover.indexOf('\n');
     if (!line) continue;
     const msg = JSON.parse(line);
     if (msg.type === 'hello') {
-      state = new State(msg);
-    } else if (msg.type === 'batch' && state) {
-      state.applyBatch(msg);
-      const orders = state.toWireOrders(bot.onBatch(state, msg));
-      state.record(orders);
+      book = new Book(msg);
+    } else if (msg.type === 'batch' && book) {
+      book.applyBatch(msg);
+      const orders = book.encodeOrders(strategy.onBatch(book, msg));
+      book.remember(orders);
       process.stdout.write(
         JSON.stringify({ type: 'reply', seq: msg.seq, orders }) + '\n',
       );

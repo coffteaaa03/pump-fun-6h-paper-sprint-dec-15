@@ -1,34 +1,32 @@
-// Defensive two-sleeve paper-trading bot for the pump.fun 6h replay.
+// Two-sleeve defensive strategy for the pump.fun 6-hour paper replay.
 //
-// Why defensive: on the kit dev window every house pilot (momentum, reversion,
-// sniper) finished negative, and a latency-2 event study shows the average
-// post-fill return of momentum signals is below the ~2.5% round-trip curve
-// fees. So this bot trades small, only in two narrow situations, and spends
-// the rest of the window in cash:
+// Evidence behind the shape: every house pilot (momentum, reversion,
+// sniper) lost money on the dev window, and round-trip curve fees of
+// roughly 2.5% eat the average momentum signal at two slots of latency.
+// So the bot sits in cash except for two narrow, cheap-to-be-wrong
+// situations, plus tiny probes that exist only to clear the guardrail
+// bar of a 0.01 SOL round trip on at least 20 coins:
 //
-// 1. Early sleeve: a launch a few slots old where the creator put in a modest
-//    buy (0.08-1.2 SOL, not a bundle), at least 3 other wallets bought, nobody
-//    has sold yet, and the price has not already run. Stake 0.07 SOL,
-//    hard exit within ~10 slots, +18% take profit, -10% stop. A bad fill
-//    here costs at most ~0.006 SOL, which is the point: false starts are
-//    cheap, and only the right tail pays for the fees.
-// 2. Completion-ride sleeve: a curve whose real reserve reached 42-78 SOL
-//    (completion is at ~85) with fresh net inflow. On the dev window curves
-//    crossing 50 SOL within 1000 slots completed ~67% of the time, and the
-//    remaining run to completion is worth far more than the fees. One
-//    0.30 SOL stake, no pyramiding (adds only enlarged the loss when a
-//    curve rugged in a single slot on the dev window), exit at +35%, on a
-//    12% value stop, or if the reserve falls 18% from its peak.
-// 3. Guardrail probes: the minimum bar needs a >= 0.01 SOL round trip on at
-//    least 20 coins. If the two sleeves are behind pace for 24 round trips
-//    over a 6-hour window, the bot round-trips 0.0125 SOL on a liquid,
-//    price-flat curve and sells as soon as the buy lands.
+//   early  a launch 2-12 slots old, creator bought a modest 0.08-1.2
+//          SOL (not a bundle), at least four other wallets bought, no
+//          sells yet, price not already run up. 0.07 SOL, out within
+//          10 slots, +18% target, -10% stop, instant exit if the
+//          creator sells. A false start costs a few thousandths.
+//   ride   a curve whose real reserve reached 55-78 SOL (graduation
+//          is near 85) with fresh net inflow from several buyers.
+//          One 0.30 SOL stake, never pyramided: adds only enlarged
+//          losses when a curve rugged in a single slot on dev data.
+//          Out at +35%, at a 12% value stop, after 1200 slots, or
+//          when the reserve falls 18% under its peak.
+//   probe  0.0125 SOL round trips on liquid, price-flat curves, only
+//          while behind pace for 26 round trips by hour five.
 //
-// Deterministic: no clock, no randomness, no I/O; iteration only over
-// insertion-ordered maps fed by the batch stream. Orders per batch stay
-// well under the cap of 16, at most 5 positions are ever committed, buys
-// respect the 1%-of-real-reserve cap, and total committed exposure is
-// capped so drawdown stays far below the 50% guardrail.
+// A session loss brake watches realized PnL from fills: past -0.12 SOL
+// new non-probe stakes halve, past -0.25 SOL they stop entirely.
+// Probes are exempt so the brake can never cost the 20-coin bar.
+//
+// Deterministic throughout: no clock, no randomness, no I/O, and only
+// insertion-ordered maps fed by the batch stream are iterated.
 
 export interface Params {
   earlyStake: number; earlyMinAge: number; earlyMaxAge: number;
@@ -56,271 +54,296 @@ export const DEFAULT_PARAMS: Params = {
   brakeHalf: -0.12, brakeStop: -0.25,
 };
 
-const SOL = 1e9;
-const FEE_KEEP = 0.9875; // 95 + 30 bps curve fees on a sell
+const LAMPORTS = 1e9;
+const SELL_KEEP = 0.9875; // what survives the 95+30 bps curve fees on a sell
+const LAUNCH_PRICE = 30e9 / 1073e12; // virtual reserves of a fresh curve
 
-interface Tape {
+interface Coin {
   creator: string;
-  created: number;
-  buyers: Set<string>;
-  devBuy: number;
-  devSell: boolean;
-  sells: number;
-  recent: { slot: number; net: number; user: string; buy: boolean }[];
-  prices: { slot: number; price: number }[];
-  peakRq: number;
-  entries: number;
+  born: number;
+  freshBuyers: Set<string>;
+  creatorBought: number;
+  creatorSold: boolean;
+  sellCount: number;
+  flow: { slot: number; signed: number; user: string; buy: boolean }[];
+  marks: { slot: number; price: number }[];
+  peakReserve: number;
+  attempts: number;
   sleeve: string;
-  entrySlot: number;
+  enteredAt: number;
   committed: number;
-  lastAddSlot: number;
+  lastAddAt: number;
   exiting: boolean;
-  probe: boolean;
-  buyFilled: number;
-  sellFilled: boolean;
+  isProbe: boolean;
+  spent: number;
 }
 
 export function createBot(p: Params = DEFAULT_PARAMS) {
-  const tapes = new Map<string, Tape>();
-  const roundTrips = new Set<string>();
-  let realized = 0; // sell proceeds minus buy spend, from fills (SOL)
-  let startTime = 0;
-  let nowTime = 0;
+  const coins = new Map<string, Coin>();
+  const finishedTrips = new Set<string>();
+  let realizedSol = 0;
+  let firstBlockTime = 0;
+  let latestBlockTime = 0;
 
-  const tape = (mint: string, slot: number): Tape => {
-    let t = tapes.get(mint);
-    if (!t) {
-      t = {
-        creator: '', created: slot, buyers: new Set(), devBuy: 0, devSell: false,
-        sells: 0, recent: [], prices: [], peakRq: 0, entries: 0, sleeve: '',
-        entrySlot: -1, committed: 0, lastAddSlot: -1, exiting: false,
-        probe: false, buyFilled: 0, sellFilled: false,
+  function coin(mint: string, slot: number): Coin {
+    let c = coins.get(mint);
+    if (!c) {
+      c = {
+        creator: '', born: slot, freshBuyers: new Set(), creatorBought: 0,
+        creatorSold: false, sellCount: 0, flow: [], marks: [], peakReserve: 0,
+        attempts: 0, sleeve: '', enteredAt: -1, committed: 0, lastAddAt: -1,
+        exiting: false, isProbe: false, spent: 0,
       };
-      tapes.set(mint, t);
+      coins.set(mint, c);
     }
-    return t;
-  };
+    return c;
+  }
 
-  const priceOf = (curve: any): number =>
+  const spotPrice = (curve: any): number =>
     curve && curve.virtual_token_reserves > 0n
       ? Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves)
       : 0;
 
-  // What selling the whole position would roughly return, fees included.
-  const closeValue = (state: any, mint: string): number => {
-    const pos = state.positions.get(mint);
+  // Rough proceeds of selling the whole holding now, sell fees included.
+  function liquidationValue(state: any, mint: string): number {
+    const holding = state.positions.get(mint);
     const curve = state.curves.get(mint);
-    if (!pos || !curve) return 0;
-    const tokens = Number(pos.token_amount);
+    if (!holding || !curve) return 0;
+    const tokens = Number(holding.token_amount);
     const vt = Number(curve.virtual_token_reserves);
     const vq = Number(curve.virtual_quote_reserves);
     if (tokens <= 0 || vt <= 0) return 0;
-    return (tokens * vq) / (vt + tokens) * FEE_KEEP;
-  };
+    return (tokens * vq) / (vt + tokens) * SELL_KEEP;
+  }
 
-  const recentFlow = (t: Tape, slot: number, window: number) => {
+  function windowFlow(c: Coin, slot: number, span: number) {
     let net = 0;
     const buyers = new Set<string>();
-    for (const r of t.recent) {
-      if (r.slot < slot - window) continue;
-      net += r.net;
-      if (r.buy) buyers.add(r.user);
+    for (const f of c.flow) {
+      if (f.slot < slot - span) continue;
+      net += f.signed;
+      if (f.buy) buyers.add(f.user);
     }
     return { net, buyers: buyers.size };
-  };
+  }
+
+  function ingestEvents(state: any, batch: any): string[] {
+    const touched: string[] = [];
+    for (const e of batch.events) {
+      if (e.block_time) {
+        if (!firstBlockTime) firstBlockTime = e.block_time;
+        latestBlockTime = Math.max(latestBlockTime, e.block_time);
+      }
+      const c = coin(e.mint, e.slot);
+      if (!touched.includes(e.mint)) touched.push(e.mint);
+      if (e.event === 'CreateEvent') {
+        c.creator = e.creator;
+        c.born = e.slot;
+      } else if (e.event === 'TradeEvent') {
+        const amount = Number(BigInt(e.sol_amount)) / LAMPORTS;
+        const curve = state.curves.get(e.mint);
+        if (curve) {
+          c.peakReserve = Math.max(
+            c.peakReserve, Number(curve.real_quote_reserves) / LAMPORTS);
+          c.marks.push({ slot: e.slot, price: spotPrice(curve) });
+          while (c.marks.length > 2 && c.marks[0].slot < batch.slot - 300) {
+            c.marks.shift();
+          }
+        }
+        c.flow.push({
+          slot: e.slot, signed: e.is_buy ? amount : -amount,
+          user: e.user, buy: !!e.is_buy,
+        });
+        while (c.flow.length > 2 && c.flow[0].slot < batch.slot - 60) c.flow.shift();
+        if (e.is_buy) {
+          if (e.user === c.creator) c.creatorBought += amount;
+          else if (e.slot - c.born <= 30) c.freshBuyers.add(e.user);
+        } else {
+          c.sellCount += 1;
+          if (e.user === c.creator) c.creatorSold = true;
+        }
+      }
+    }
+    return touched;
+  }
+
+  function ingestFills(state: any, batch: any) {
+    for (const f of batch.fills) {
+      const c = coins.get(f.mint);
+      if (!c) continue;
+      if (f.status !== 'filled') {
+        // A refused order must neither leak exposure nor block an exit.
+        if (f.side === 'sell') c.exiting = false;
+        if (f.side === 'buy' && !state.positions.has(f.mint) && c.spent === 0) {
+          c.sleeve = '';
+          c.committed = 0;
+          c.isProbe = false;
+        }
+        continue;
+      }
+      if (f.side === 'buy') {
+        c.spent += Number(BigInt(f.quote_lamports)) / LAMPORTS;
+      }
+      if (f.side === 'sell') {
+        realizedSol += Number(BigInt(f.quote_lamports)) / LAMPORTS - c.spent;
+        c.exiting = false;
+        if (c.spent >= 0.01) finishedTrips.add(f.mint);
+        if (!state.positions.has(f.mint)) {
+          c.sleeve = '';
+          c.committed = 0;
+          c.isProbe = false;
+          c.spent = 0;
+        }
+      }
+    }
+  }
 
   return {
     onBatch(state: any, batch: any) {
       const slot: number = batch.slot;
       const orders: any[] = [];
-      const touched: string[] = [];
+      const touched = ingestEvents(state, batch);
+      ingestFills(state, batch);
 
-      for (const e of batch.events) {
-        if (e.block_time) {
-          if (!startTime) startTime = e.block_time;
-          nowTime = Math.max(nowTime, e.block_time);
-        }
-        const t = tape(e.mint, e.slot);
-        if (!touched.includes(e.mint)) touched.push(e.mint);
-        if (e.event === 'CreateEvent') {
-          t.creator = e.creator;
-          t.created = e.slot;
-        } else if (e.event === 'TradeEvent') {
-          const amt = Number(BigInt(e.sol_amount)) / SOL;
-          const curve = state.curves.get(e.mint);
-          if (curve) {
-            t.peakRq = Math.max(t.peakRq, Number(curve.real_quote_reserves) / SOL);
-            t.prices.push({ slot: e.slot, price: priceOf(curve) });
-            while (t.prices.length > 2 && t.prices[0].slot < slot - 300) t.prices.shift();
-          }
-          t.recent.push({ slot: e.slot, net: e.is_buy ? amt : -amt, user: e.user, buy: !!e.is_buy });
-          while (t.recent.length > 2 && t.recent[0].slot < slot - 60) t.recent.shift();
-          if (e.is_buy) {
-            if (e.user === t.creator) t.devBuy += amt;
-            else if (e.slot - t.created <= 30) t.buyers.add(e.user);
-          } else {
-            t.sells += 1;
-            if (e.user === t.creator) t.devSell = true;
-          }
-        }
-      }
-
-      for (const f of batch.fills) {
-        const t = tapes.get(f.mint);
-        if (!t) continue;
-        if (f.status !== 'filled') {
-          // A failed/rejected order must not leak exposure or block exits.
-          if (f.side === 'sell') t.exiting = false;
-          if (f.side === 'buy' && !state.positions.has(f.mint) && t.buyFilled === 0) {
-            t.sleeve = '';
-            t.committed = 0;
-            t.probe = false;
-          }
-          continue;
-        }
-        if (f.side === 'buy') t.buyFilled += Number(BigInt(f.quote_lamports)) / SOL;
-        if (f.side === 'sell') {
-          realized += Number(BigInt(f.quote_lamports)) / SOL - t.buyFilled;
-          t.sellFilled = true;
-          t.exiting = false;
-          if (t.buyFilled >= 0.01) roundTrips.add(f.mint);
-          if (!state.positions.has(f.mint)) {
-            t.sleeve = '';
-            t.committed = 0;
-            t.probe = false;
-            t.buyFilled = 0;
-          }
-        }
-      }
-
-      const tx = Number(state.txFeeLamports()) / SOL;
-      const free = Number(state.freeCashLamports()) / SOL;
+      const txFee = Number(state.txFeeLamports()) / LAMPORTS;
+      const freeCash = Number(state.freeCashLamports()) / LAMPORTS;
       let exposure = 0;
       let earlyOpen = 0;
-      for (const t of tapes.values()) {
-        if (t.sleeve) exposure += t.committed;
-        if (t.sleeve === 'early') earlyOpen += 1;
+      for (const c of coins.values()) {
+        if (c.sleeve) exposure += c.committed;
+        if (c.sleeve === 'early') earlyOpen += 1;
       }
-      const committedCount = state.committedPositionCount();
-      const maxOpen = state.hello.caps.max_open_positions;
-      let slotsFree = maxOpen - committedCount;
+      let slotsFree = state.hello.caps.max_open_positions -
+        state.committedPositionCount();
 
-      // Exits first: a position we want out of never waits behind a new buy.
-      for (const [mint, pos] of state.positions) {
-        const t = tapes.get(mint);
-        if (!t || t.exiting) continue;
-        const cost = Number(pos.cost_lamports) / SOL;
-        const value = closeValue(state, mint) / SOL;
+      // Exits are decided before entries: leaving never queues behind buying.
+      for (const [mint, holding] of state.positions) {
+        const c = coins.get(mint);
+        if (!c || c.exiting) continue;
+        const cost = Number(holding.cost_lamports) / LAMPORTS;
+        const value = liquidationValue(state, mint) / LAMPORTS;
         const ratio = cost > 0 ? value / cost : 1;
-        const held = slot - t.entrySlot;
+        const heldFor = slot - c.enteredAt;
         const curve = state.curves.get(mint);
-        const rq = curve ? Number(curve.real_quote_reserves) / SOL : 0;
-        let exit = false;
-        if (t.probe) exit = true;
-        else if (t.sleeve === 'early') {
-          exit = ratio >= p.earlyTp || ratio <= p.earlySl || held >= p.earlyHold || t.devSell;
-        } else if (t.sleeve === 'ride') {
-          exit = ratio <= p.rideSl || ratio >= 1.35 || held >= p.rideHold ||
-            (t.peakRq > 0 && rq < t.peakRq * 0.82);
-        } else if (held >= 30) exit = true;
-        if (exit && orders.length < 12) {
-          orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10000 });
-          t.exiting = true;
+        const reserve = curve ? Number(curve.real_quote_reserves) / LAMPORTS : 0;
+        let leave = false;
+        if (c.isProbe) leave = true;
+        else if (c.sleeve === 'early') {
+          leave = ratio >= p.earlyTp || ratio <= p.earlySl ||
+            heldFor >= p.earlyHold || c.creatorSold;
+        } else if (c.sleeve === 'ride') {
+          leave = ratio <= p.rideSl || ratio >= 1.35 || heldFor >= p.rideHold ||
+            (c.peakReserve > 0 && reserve < c.peakReserve * 0.82);
+        } else if (heldFor >= 30) leave = true;
+        if (leave && orders.length < 12) {
+          orders.push({
+            side: 'sell', mint, token_amount: holding.token_amount,
+            max_slippage_bps: 10000,
+          });
+          c.exiting = true;
         }
       }
 
-      // Session loss brake: after realized losses pass brakeHalf, new
-      // non-probe stakes halve; past brakeStop, only guardrail probes open.
-      // Probes are exempt so the 20-coin bar is never sacrificed to the brake.
-      const brakeScale = realized <= p.brakeStop ? 0 : realized <= p.brakeHalf ? 0.5 : 1;
-      const tryBuy = (mint: string, want0: number, slip: number, sleeve: string): boolean => {
-        const want = sleeve === 'probe' ? want0 : want0 * brakeScale;
+      const brakeScale =
+        realizedSol <= p.brakeStop ? 0 : realizedSol <= p.brakeHalf ? 0.5 : 1;
+
+      const tryBuy = (
+        mint: string, nominal: number, slipBps: number, sleeve: string,
+      ): boolean => {
+        const want = sleeve === 'probe' ? nominal : nominal * brakeScale;
         if (want <= 0) return false;
         if (orders.length >= 12 || exposure + want > p.maxExposure) return false;
-        const cap = Number(state.maxBuyLamports(mint)) / SOL;
+        const cap = Number(state.maxBuyLamports(mint)) / LAMPORTS;
         const amount = Math.min(want, cap * 0.95);
-        if (amount < 0.012 || free - exposure < amount + tx) return false;
+        if (amount < 0.012 || freeCash - exposure < amount + txFee) return false;
         orders.push({
           side: 'buy', mint,
-          quote_lamports: BigInt(Math.floor(amount * SOL)),
-          max_slippage_bps: slip,
+          quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
+          max_slippage_bps: slipBps,
         });
-        const t = tape(mint, slot);
-        if (!t.sleeve) {
-          t.sleeve = sleeve;
-          t.entrySlot = slot;
-          t.entries += 1;
+        const c = coin(mint, slot);
+        if (!c.sleeve) {
+          c.sleeve = sleeve;
+          c.enteredAt = slot;
+          c.attempts += 1;
         }
-        t.committed += amount;
-        t.lastAddSlot = slot;
+        c.committed += amount;
+        c.lastAddAt = slot;
         exposure += amount;
         return true;
       };
 
-      // Completion-ride entries and add-ons (highest priority sleeve).
+      // Completion rides first: they are the sleeve with a real edge.
       for (const mint of touched) {
-        const t = tapes.get(mint)!;
+        const c = coins.get(mint)!;
         const curve = state.curves.get(mint);
         if (!curve || curve.complete) continue;
-        const rq = Number(curve.real_quote_reserves) / SOL;
-        const age = slot - t.created;
-        if (t.sleeve === 'ride' && state.positions.has(mint)) {
-          const cost = Number(state.positions.get(mint).cost_lamports) / SOL;
-          const value = closeValue(state, mint) / SOL;
-          if (t.committed < p.rideMaxStake && slot - t.lastAddSlot >= 10 &&
-              rq >= p.rideMinRq && value >= cost && recentFlow(t, slot, 25).net > 0) {
-            tryBuy(mint, Math.min(p.rideAdd, p.rideMaxStake - t.committed), p.rideSlip, 'ride');
+        const reserve = Number(curve.real_quote_reserves) / LAMPORTS;
+        const age = slot - c.born;
+        if (c.sleeve === 'ride' && state.positions.has(mint)) {
+          const cost = Number(state.positions.get(mint).cost_lamports) / LAMPORTS;
+          const value = liquidationValue(state, mint) / LAMPORTS;
+          if (c.committed < p.rideMaxStake && slot - c.lastAddAt >= 10 &&
+              reserve >= p.rideMinRq && value >= cost &&
+              windowFlow(c, slot, 25).net > 0) {
+            tryBuy(mint, Math.min(p.rideAdd, p.rideMaxStake - c.committed),
+              p.rideSlip, 'ride');
           }
           continue;
         }
-        if (t.sleeve || t.entries > 0 || slotsFree <= 0) continue;
-        if (rq < p.rideMinRq || rq > p.rideMaxRq || age > p.rideMaxAge) continue;
-        const flow = recentFlow(t, slot, 25);
+        if (c.sleeve || c.attempts > 0 || slotsFree <= 0) continue;
+        if (reserve < p.rideMinRq || reserve > p.rideMaxRq) continue;
+        if (age > p.rideMaxAge) continue;
+        const flow = windowFlow(c, slot, 25);
         if (flow.net < p.rideMinFlow || flow.buyers < 3) continue;
         if (tryBuy(mint, p.rideStake, p.rideSlip, 'ride')) slotsFree -= 1;
       }
 
-      // Early selective entries.
+      // Early launches: keep one position slot in reserve for a ride.
       for (const mint of touched) {
         if (slotsFree <= 1 || earlyOpen >= p.maxEarlyOpen) break;
-        const t = tapes.get(mint)!;
+        const c = coins.get(mint)!;
         const curve = state.curves.get(mint);
-        if (!curve || curve.complete || t.sleeve || t.entries > 0) continue;
-        const rq = Number(curve.real_quote_reserves) / SOL;
-        const age = slot - t.created;
+        if (!curve || curve.complete || c.sleeve || c.attempts > 0) continue;
+        const reserve = Number(curve.real_quote_reserves) / LAMPORTS;
+        const age = slot - c.born;
         if (age < p.earlyMinAge || age > p.earlyMaxAge) continue;
-        if (t.buyers.size < p.earlyMinBuyers || t.sells > 0 || t.devSell) continue;
-        if (t.devBuy < p.earlyMinDev || t.devBuy > p.earlyMaxDev) continue;
-        if (rq < p.earlyMinRq || rq > p.earlyMaxRq) continue;
-        const runup = priceOf(curve) / (30e9 / 1073e12);
-        if (runup > p.earlyMaxRunup) continue;
-        if (recentFlow(t, slot, 15).net <= 0) continue;
+        if (c.freshBuyers.size < p.earlyMinBuyers) continue;
+        if (c.sellCount > 0 || c.creatorSold) continue;
+        if (c.creatorBought < p.earlyMinDev || c.creatorBought > p.earlyMaxDev) {
+          continue;
+        }
+        if (reserve < p.earlyMinRq || reserve > p.earlyMaxRq) continue;
+        if (spotPrice(curve) / LAUNCH_PRICE > p.earlyMaxRunup) continue;
+        if (windowFlow(c, slot, 15).net <= 0) continue;
         if (tryBuy(mint, p.earlyStake, p.earlySlip, 'early')) {
           slotsFree -= 1;
           earlyOpen += 1;
         }
       }
 
-      // Guardrail probes, only when behind pace for the 20-coin bar. Pace
-      // aims at probeTarget round trips by hour five of a six-hour window,
-      // so a quiet final hour cannot leave the bar unmet.
-      const elapsed = startTime ? nowTime - startTime : 0;
-      const paceTarget = Math.floor(p.probeTarget * Math.min(elapsed / 18000, 1));
-      const openTrips = [...tapes.values()].filter((t) => t.sleeve && t.buyFilled >= 0.01).length;
-      if (elapsed > 900 && slotsFree > 0 && roundTrips.size + openTrips < paceTarget) {
+      // Probes only while behind pace; pace targets the full count by
+      // hour five so a quiet last hour cannot strand the guardrail bar.
+      const elapsed = firstBlockTime ? latestBlockTime - firstBlockTime : 0;
+      const paceGoal = Math.floor(p.probeTarget * Math.min(elapsed / 18000, 1));
+      const openTrips = [...coins.values()]
+        .filter((c) => c.sleeve && c.spent >= 0.01).length;
+      if (elapsed > 900 && slotsFree > 0 &&
+          finishedTrips.size + openTrips < paceGoal) {
         for (const mint of touched) {
-          if (slotsFree <= 0 || roundTrips.size + openTrips >= paceTarget) break;
-          const t = tapes.get(mint)!;
+          if (slotsFree <= 0 || finishedTrips.size + openTrips >= paceGoal) break;
+          const c = coins.get(mint)!;
           const curve = state.curves.get(mint);
-          if (!curve || curve.complete || t.sleeve || t.entries > 0) continue;
-          const rq = Number(curve.real_quote_reserves) / SOL;
-          if (rq < p.probeMinRq || slot - t.created < 100) continue;
-          const old = t.prices.find((x) => x.slot >= slot - 60);
-          const now = priceOf(curve);
-          if (!old || old.price <= 0 || Math.abs(now / old.price - 1) > 0.04) continue;
-          t.probe = true;
+          if (!curve || curve.complete || c.sleeve || c.attempts > 0) continue;
+          const reserve = Number(curve.real_quote_reserves) / LAMPORTS;
+          if (reserve < p.probeMinRq || slot - c.born < 100) continue;
+          const oldMark = c.marks.find((m) => m.slot >= slot - 60);
+          const nowPrice = spotPrice(curve);
+          if (!oldMark || oldMark.price <= 0) continue;
+          if (Math.abs(nowPrice / oldMark.price - 1) > 0.04) continue;
+          c.isProbe = true;
           if (tryBuy(mint, p.probeSol, 200, 'probe')) slotsFree -= 1;
-          else t.probe = false;
+          else c.isProbe = false;
         }
       }
 
